@@ -1,0 +1,1083 @@
+--[[
+    Rayfield Edition
+    Credits to Rayfield for making this gui lib
+--]]
+
+-- SERVICES
+local Players         = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService  = game:GetService("UserInputService")
+local RunService        = game:GetService("RunService")
+local TweenService      = game:GetService("TweenService")
+local ContextActionService = game:GetService("ContextActionService")
+local VIM               = game:GetService("VirtualInputManager")
+
+-- PLAYER REFS
+local player   = Players.LocalPlayer
+local username = player.Name
+
+local Data, Values, pv, powerAdder, ClanSkillsFolder, Clan_Skills
+
+local function initRefs()
+    local pd = ReplicatedStorage:WaitForChild("Player_Data", 10)
+    local pvs = ReplicatedStorage:WaitForChild("PlayerValues", 10)
+    if pd  then Data   = pd:WaitForChild(username, 10)  end
+    if pvs then
+        Values = pvs:WaitForChild(username, 10)
+        pv     = Values
+    end
+    local gui = player:WaitForChild("PlayerGui", 10)
+    if gui then
+        powerAdder    = gui:WaitForChild("Power_Adder",  10)
+        if powerAdder then
+            ClanSkillsFolder = powerAdder:WaitForChild("Clan_Skills", 10)
+            if ClanSkillsFolder then
+                Clan_Skills = ClanSkillsFolder:WaitForChild("Skills", 10)
+            end
+        end
+    end
+end
+task.spawn(initRefs)
+
+
+-- GLOBAL STATE
+getgenv().loopingCommands = getgenv().loopingCommands or {}
+getgenv().cooldowns       = getgenv().cooldowns       or {}
+
+local autofarmKillAura = true
+local isAttacking   = false
+local isErasing     = false
+local isonPTP       = true
+
+-- Orb collection
+local orbInstaKill    = false
+local orbHealthRegen  = false
+local orbDoublePoints = false
+local healthRegenThreshold = 0.5  -- collect regen orb if HP below 50%
+
+
+-- Autofarm
+local autofarmActive   = false
+local autofarmThread   = nil
+local autofarmPosition = "Behind"
+local autofarmStuds    = 5
+local autofarmSpeed = 20 
+
+
+-- UTILITIES
+local function sendMessage(msg)
+    local ce = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
+    if ce and ce:FindFirstChild("SayMessageRequest") then
+        ce.SayMessageRequest:FireServer(tostring(msg), "All")
+    end
+end
+
+local function isOnCooldown(name, duration)
+    duration = duration or 5
+    local cd = getgenv().cooldowns
+    if cd[name] and cd[name] > tick() then return true end
+    cd[name] = tick() + duration
+    return false
+end
+
+local function notify(title, content, duration)
+    Rayfield:Notify({ Title = title, Content = content, Duration = duration or 3 })
+end
+
+
+-- MODES
+local function semiGodMode()
+    local r = ReplicatedStorage.Remotes:FindFirstChild("heal_tang123asd")
+    if r then r:FireServer(true); sendMessage("Semi God Mode activated!") end
+end
+
+local function kamiMode()
+    local r = ReplicatedStorage.Remotes:FindFirstChild("regeneration_breathing_remote")
+    if r then r:FireServer(true); sendMessage("Kami Mode activated!") end
+end
+
+local function burnMode()
+    local r = ReplicatedStorage.Remotes:FindFirstChild("heart_ablaze_mode_remote")
+    if r then r:FireServer(true); sendMessage("Burn mode activated!") end
+end
+
+local function buffMode()
+    local r = ReplicatedStorage.Remotes:FindFirstChild("war_Drums_remote")
+    if r then r:FireServer(true); sendMessage("Buff mode activated!") end
+end
+
+local function accelerateMode()
+    local r = ReplicatedStorage.Remotes:FindFirstChild("thundertang123")
+    if r then r:FireServer(true); sendMessage("Accelerate mode activated!") end
+end
+
+-- SAR helpers (kept as separate remotes)
+local function sar()
+    local r = ReplicatedStorage.Remotes:FindFirstChild("clan_furiosity_add")
+    if r then r:FireServer(true); sendMessage("Processing Heal") end
+end
+
+-- Loop wrappers
+local function startLoop(key, remoteName, label, interval)
+    if getgenv().loopingCommands[key] then return end
+    getgenv().loopingCommands[key] = true
+    task.spawn(function()
+        while getgenv().loopingCommands[key] do
+            local r = ReplicatedStorage.Remotes:FindFirstChild(remoteName)
+            if r then r:FireServer(true) end
+            task.wait(interval or 10)
+        end
+    end)
+    sendMessage("Loop " .. label .. " started!")
+end
+
+local function stopLoop(key, label)
+    getgenv().loopingCommands[key] = false
+    sendMessage("Loop " .. label .. " stopped.")
+end
+
+
+-- RACE / STATS
+local function changeRace(raceVal, raceName)
+    if not Data then return end
+    if Data.Race.Value ~= raceVal then
+        Data.Race.Value = raceVal
+        sendMessage(username .. "'s race set to " .. raceName)
+    else
+        sendMessage(username .. "'s race is already " .. raceName)
+    end
+end
+
+local function infiniteBreath()
+    if not Values then return end
+    Values.Breath.MaxValue = 1e9
+    Values.Breath.Value    = 1e9
+    sendMessage("Breath set to max!")
+end
+
+local function infiniteStamina()
+    if not Values then return end
+    if Values.Stamina.MinValue == 0 then
+        Values.Stamina.MinValue = Values.Stamina.MaxValue
+        sendMessage("Stamina set to infinite!")
+    end
+end
+
+
+-- INVINCIBILITY / STUN
+local function activateInvincibility()
+    if not pv then return end
+    local ld    = pv:FindFirstChild("LastDamaged")
+    local combo = pv:FindFirstChild("Combo")
+    if ld and combo then
+        local iwp = ld:FindFirstChild("IfWasPlayer")
+        if iwp then iwp.Parent = combo end
+    end
+end
+
+local function deactivateInvincibility()
+    if not pv then return end
+    local ld    = pv:FindFirstChild("LastDamaged")
+    local combo = pv:FindFirstChild("Combo")
+    if ld and combo then
+        local iwp = combo:FindFirstChild("IfWasPlayer")
+        if iwp then iwp.Parent = ld end
+    end
+end
+
+local function addStun()
+    if not pv then return end
+    if not pv:FindFirstChild("Stun") then
+        local s = Instance.new("BoolValue")
+        s.Name   = "Stun"
+        s.Parent = pv
+    end
+end
+
+local function removeStunOnce()
+    local removed = false
+    for _, name in ipairs({"Stun", "iframe", "RagDoll"}) do
+        local obj = pv and pv:FindFirstChild(name)
+        if obj then obj:Destroy(); removed = true end
+    end
+    return removed
+end
+
+local function startErasing()
+    if isErasing then return end
+    isErasing = true
+    task.spawn(function()
+        while isErasing do
+            removeStunOnce()
+            task.wait(0.05)
+        end
+    end)
+end
+
+local function stopErasing()
+    isErasing = false
+    sendMessage("Erasing stopped.")
+end
+
+
+-- COOLDOWNS / MASTERS
+local newSkills = {
+    "Akaza_Bda","Arrow","Beast_Breathing","Blood_Burst","Claw","Dream_Bda",
+    "Fist","Flame_Breathing","Flesh_Manipulation","Ice_Bda","Insect_Breathing",
+    "Mist_Breathing","Reaper","Scythe","Snow_Breathing","Sound_Breathing",
+    "Swamp_Bda","Sword","Tamari","Thunder_Breathing","War_Fans","Water_Breathing","Wind_Breathing"
+}
+
+local function resetClanCooldowns()
+    if not Clan_Skills then return end
+    for _, skill in pairs(Clan_Skills:GetChildren()) do
+        local cd = skill:FindFirstChild("CoolDown")
+        if cd and cd:IsA("NumberValue") then cd.Value = 1 end
+    end
+    sendMessage("Clan skill cooldowns reset!")
+end
+
+local function resetAllCooldowns()
+    if not powerAdder then return end
+    for _, skillName in ipairs(newSkills) do
+        local sf = powerAdder:FindFirstChild(skillName)
+        if sf then
+            local s = sf:FindFirstChild("Skills")
+            if s then
+                for _, cfg in pairs(s:GetChildren()) do
+                    local cd = cfg:FindFirstChild("CoolDown")
+                    if cd then cd.Value = 1 end
+                end
+            end
+        end
+    end
+    sendMessage("All skill cooldowns set to 1!")
+end
+
+local function resetMastery()
+    if not powerAdder then return end
+    for _, a in pairs(powerAdder:GetChildren()) do
+        for _, b in pairs(a:GetChildren()) do
+            for _, c in pairs(b:GetChildren()) do
+                local m = c:FindFirstChild("Mastery")
+                if m and m:IsA("IntValue") then m.Value = 0 end
+            end
+        end
+    end
+    sendMessage("Mastery reset!")
+end
+
+
+-- SKILL MOVERS
+local skillFolderMap = {
+    Skills2="God Speed",    Skills3="Regeneration",   Skills4="Heart Ablaze",
+    Skills5="Immense Reflexes", Skills6="Spacial Awareness", Skills7="Furiosity",
+    Skills8="Final Resort", Skills9="Soothing Voice"
+}
+
+local function moveSkillToSkills(skillName)
+    if not ClanSkillsFolder then return end
+    local dest = ClanSkillsFolder:FindFirstChild("Skills")
+    for folderName in pairs(skillFolderMap) do
+        local folder = ClanSkillsFolder:FindFirstChild(folderName)
+        if folder then
+            local obj = folder:FindFirstChild(skillName)
+            if obj then obj.Parent = dest; return end
+        end
+    end
+end
+
+local function returnSkillToFolder(skillName)
+    if not ClanSkillsFolder then return end
+    for folderName, skill in pairs(skillFolderMap) do
+        if skill == skillName then
+            local folder = ClanSkillsFolder:FindFirstChild(folderName)
+            local src    = ClanSkillsFolder.Skills:FindFirstChild(skillName)
+            if folder and src then src.Parent = folder; return end
+        end
+    end
+end
+
+
+-- GLOBAL ANALYSIS  (prints to console)
+local function globalAnalysis(fieldName, label, num)
+    sendMessage("Processing analysis #" .. num)
+    for _, p in ipairs(Players:GetPlayers()) do
+        local pd = ReplicatedStorage:FindFirstChild("Player_Data")
+        if pd and pd:FindFirstChild(p.Name) then
+            local f = pd[p.Name]:FindFirstChild(fieldName)
+            if f then
+                print(p.Name .. " | " .. label .. ": " .. tostring(f.Value))
+            end
+        end
+    end
+end
+
+
+-- TELEPORTATION
+local lastDirection = Vector3.new(0, 0, 1)
+local isMoving      = false
+
+RunService.Heartbeat:Connect(function()
+    local char = player.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    local vel = hrp.Velocity
+    if vel.Magnitude > 0.1 then
+        lastDirection = vel.Unit
+        isMoving = true
+    else
+        isMoving = false
+    end
+end)
+
+local function teleportDir(dist)
+    local char = player.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    local y = hrp.Position.Y
+    hrp.CFrame = hrp.CFrame + lastDirection.Unit * dist
+    hrp.CFrame = CFrame.new(hrp.Position.X, y, hrp.Position.Z)
+end
+
+UserInputService.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if input.KeyCode == Enum.KeyCode.R then     teleportDir(30)
+    elseif input.KeyCode == Enum.KeyCode.E then teleportDir(10)
+    elseif input.KeyCode == Enum.KeyCode.T then teleportDir(60)
+    end
+end)
+
+-- PTP  (LeftCtrl)
+local function getNearestPlayer()
+    local char = player.Character
+    if not char then return nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    local best, bestDist = nil, math.huge
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= player and p.Character then
+            local ohrp = p.Character:FindFirstChild("HumanoidRootPart")
+            if ohrp then
+                local d = (hrp.Position - ohrp.Position).Magnitude
+                if d < bestDist then best, bestDist = p, d end
+            end
+        end
+    end
+    return best
+end
+
+UserInputService.InputBegan:Connect(function(input, gpe)
+    if not isonPTP or gpe then return end
+    if input.KeyCode == Enum.KeyCode.LeftControl then
+        local np = getNearestPlayer()
+        if np then
+            local ohrp = np.Character:FindFirstChild("HumanoidRootPart")
+            if ohrp then player.Character:SetPrimaryPartCFrame(ohrp.CFrame) end
+        end
+    end
+end)
+
+
+-- KILL AURA CORE
+local function doKillAura()
+    local remote = ReplicatedStorage.Remotes.To_Server:FindFirstChild("Handle_Initiate_S")
+    if not remote then return end
+    local char = player.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChild("Humanoid")
+    if not hrp or not hum then return end
+    local method = "Sword_Combat_Slash"
+    for _ = 1, 7 do
+        pcall(function()
+            remote:FireServer(method, player, char, hrp, hum, 919,       "ground_slash")
+            task.wait()
+            remote:FireServer(method, player, char, hrp, hum, math.huge, "ground_slash")
+            task.wait()
+        end)
+    end
+end
+
+-- G-key manual kill aura toggle
+UserInputService.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if input.KeyCode == Enum.KeyCode.G then
+        if isAttacking then
+            isAttacking = false
+        else
+            if isOnCooldown("kAttack", 1.5) then return end
+            isAttacking = true
+            task.spawn(function()
+                while isAttacking do
+                    doKillAura()
+                    task.wait(1.5)
+                end
+            end)
+        end
+    end
+end)
+
+
+-- AUTOFARM  (continuous tracking verson)
+local positionOffsets = {
+    Behind = function(cf, s) return cf * CFrame.new(0, 0,  s) end,
+    Front  = function(cf, s) return cf * CFrame.new(0, 0, -s) end,
+    Left   = function(cf, s) return cf * CFrame.new(-s, 0,  0) end,
+    Right  = function(cf, s) return cf * CFrame.new( s, 0,  0) end,
+    Above  = function(cf, s) return cf * CFrame.new(0,  s,  0) end,
+    Under  = function(cf, s) return cf * CFrame.new(0, -s,  0) end,
+}
+
+local function getNPCs()
+    local results = {}
+    local mobs = workspace:FindFirstChild("Mobs")
+    if not mobs then return results end
+    for _, entityFolder in ipairs(mobs:GetChildren()) do
+        for _, child in ipairs(entityFolder:GetChildren()) do
+            if child:IsA("Model") then
+                local hum = child:FindFirstChildWhichIsA("Humanoid")
+                local hrp = child:FindFirstChild("HumanoidRootPart")
+                if hum and hrp and hum.Health > 0 then
+                    table.insert(results, child)
+                end
+            end
+        end
+    end
+    return results
+end
+
+local function trackAndAttack(npc)
+local char = player.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local npcHum = npc:FindFirstChildWhichIsA("Humanoid")
+    local npcHRP = npc:FindFirstChild("HumanoidRootPart")
+    if not npcHum or not npcHRP then return end
+
+    local conn = RunService.Heartbeat:Connect(function()
+        if not autofarmActive then return end
+        npcHRP = npc:FindFirstChild("HumanoidRootPart")
+        if not npcHRP then return end
+
+        local offsetFn = positionOffsets[autofarmPosition] or positionOffsets["Behind"]
+        local targetCF = offsetFn(npcHRP.CFrame, autofarmStuds)
+        local dist = (hrp.Position - targetCF.Position).Magnitude
+
+        if dist > 20 then
+            -- Too far away: teleport to within ~8 studs of the target
+            hrp.CFrame = targetCF * CFrame.new(0, 0, 8)
+        else
+            -- Close enough: Lerp nto the offset position
+            -- Loosened rotation: look toward NPC with a small random yaw offset
+            local lookTarget = npcHRP.Position + Vector3.new(
+                math.random(-3, 3),
+                0,
+                math.random(-3, 3)
+            )
+            local looseLook = CFrame.lookAt(hrp.Position, lookTarget)
+
+            hrp.CFrame = hrp.CFrame:Lerp(
+                CFrame.new(targetCF.Position) * looseLook.Rotation,
+                0.2
+            )
+        end
+    end)
+
+while autofarmActive and npcHum and npcHum.Health > 0 do
+    npcHRP = npc:FindFirstChild("HumanoidRootPart")
+    if not npcHRP then break end
+
+    local dist = (hrp.Position - npcHRP.Position).Magnitude
+    if autofarmKillAura and dist <= autofarmStuds + 3 then
+        doKillAura()
+    end
+
+    -- wait 1.5s but bail instantly if NPC dies
+    local waited = 0
+    while waited < 1.6 do
+        if not autofarmActive or not npcHum or npcHum.Health <= 0 then break end
+        task.wait(0.05)
+        waited += 0.05
+    end
+end
+
+    conn:Disconnect()
+end
+
+
+-- ORB COLLECTION
+local function isOrbActive(typeName)
+    -- if the orb is already applied, it shows up in PowerupOrbs
+    local po = workspace:FindFirstChild("PowerupOrbs")
+    if not po then return false end
+    for _, child in ipairs(po:GetChildren()) do
+        if child.Name:lower():find(typeName:lower()) then
+            return true
+        end
+    end
+    return false
+end
+
+local function collectOrb(folderName)
+    local char = player.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local folder = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild(folderName)
+    if not folder then return end
+
+    for _, sphere in ipairs(folder:GetChildren()) do
+        local ti = sphere:FindFirstChild("TouchInterest")
+        if ti then
+            firetouchinterest(hrp, sphere, 0)  
+            task.wait(0.05)
+            firetouchinterest(hrp, sphere, 1)
+            return
+        end
+    end
+end
+
+local function startOrbLoop()
+    task.spawn(function()
+        while autofarmActive do
+            local char  = player.Character
+            local hum   = char and char:FindFirstChildWhichIsA("Humanoid")
+
+            -- InstaKill: collect if toggled and not already active
+            if orbInstaKill and not isOrbActive("InstaKill") then
+                collectOrb("InstaKill")
+                task.wait(0.5)
+            end
+
+            -- DoublePoints: collect if toggled and not already active
+            if orbDoublePoints and not isOrbActive("DoublePoints") then
+                collectOrb("DoublePoints")
+                task.wait(0.5)
+            end
+
+            -- HealthRegen: only collect if below threshold and not already active
+            if orbHealthRegen and hum and not isOrbActive("HealthRegen") then
+                if hum.Health / hum.MaxHealth < healthRegenThreshold then
+                    collectOrb("HealthRegen")
+                    task.wait(0.5)
+                end
+            end
+
+            task.wait(1) 
+        end
+    end)
+end
+
+local function startAutofarm()
+    if autofarmActive then return end
+    autofarmActive = true
+    startOrbLoop()
+    autofarmThread = task.spawn(function()
+        while autofarmActive do
+            local npcs = getNPCs()
+            if #npcs == 0 then task.wait(1); continue end
+            for _, npc in ipairs(npcs) do
+                if not autofarmActive then break end
+                local npcHum = npc:FindFirstChildWhichIsA("Humanoid")
+                if not npcHum or npcHum.Health <= 0 then continue end
+                trackAndAttack(npc)   -- blocks until this NPC is dead
+            end
+        end
+    end)
+end
+
+local function stopAutofarm()
+    autofarmActive = false
+    if autofarmThread then
+        pcall(task.cancel, autofarmThread)
+        autofarmThread = nil
+    end
+end
+
+-- CHRONOS LOCK
+local function chronosLock()
+    accelerateMode()
+    burnMode()
+    startLoop("buff", "war_Drums_remote", "Buff", 10)
+    infiniteBreath()
+    infiniteStamina()
+    changeRace(4, "Hybrid")
+    activateInvincibility()
+    sendMessage("Chronos Lock engaged.")
+end
+
+-- RAYFIELD INIT
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+local Window = Rayfield:CreateWindow({
+    Name              = "Kōketsu Framework",
+    Icon              = 0,
+    LoadingTitle      = "Kōketsu Framework",
+    LoadingSubtitle   = "Loading modules...",
+    Theme             = "Amethyst",
+    DisableRayfieldPrompts  = false,
+    DisableBuildWarnings    = false,
+    ConfigurationSaving     = { Enabled = false },
+    KeySystem               = false,
+})
+
+
+-- TAB: COMBAT
+local CombatTab = Window:CreateTab("⚔ Combat", 4483362458)
+
+CombatTab:CreateSection("Kill Aura")
+
+CombatTab:CreateToggle({
+    Name         = "Kill Aura (also G key)",
+    Description  = "Fires sword slash remote 14×. Toggle off to stop.",
+    CurrentValue = false,
+    Flag         = "KillAuraToggle",
+    Callback     = function(val)
+        if val then
+            if isAttacking then return end
+            isAttacking = true
+            task.spawn(function()
+                while isAttacking do
+                    doKillAura()
+                    task.wait(1.5)
+                end
+            end)
+            notify("Kill Aura", "Activated!")
+        else
+            isAttacking = false
+            notify("Kill Aura", "Deactivated.")
+        end
+    end,
+})
+
+CombatTab:CreateSection("Autofarm")
+
+CombatTab:CreateToggle({
+    Name         = "Enable Autofarm",
+    Description  = "Tweens to each NPC in Mobs and attacks them.",
+    CurrentValue = false,
+    Flag         = "AutofarmToggle",
+    Callback     = function(val)
+        if val then startAutofarm() else stopAutofarm() end
+        notify("Autofarm", val and "Started!" or "Stopped.")
+    end,
+})
+
+CombatTab:CreateDropdown({
+    Name           = "Position Relative to NPC",
+    Description    = "Where to stand when attacking",
+    Options        = { "Behind", "Front", "Left", "Right", "Above", "Under" },
+    CurrentOption  = { "Behind" },
+    MultipleOptions = false,
+    Flag           = "AutofarmPos",
+    Callback       = function(option)
+        autofarmPosition = type(option) == "table" and option[1] or option
+    end,
+})
+
+CombatTab:CreateSlider({
+    Name         = "Attack Distance",
+    Description  = "Studs to stand from NPC",
+    Range        = { 1, 10 },
+    Increment    = 1,
+    Suffix       = " studs",
+    CurrentValue = 5,
+    Flag         = "AutofarmStuds",
+    Callback     = function(val)
+        autofarmStuds = val
+    end,
+})
+
+CombatTab:CreateSlider({
+    Name         = "Movement Speed",
+    Description  = "Studs per second toward the NPC — left is slow, right is fast",
+    Range        = { 5, 200 },
+    Increment    = 5,
+    Suffix       = " studs/s",
+    CurrentValue = 20,
+    Flag         = "AutofarmSpeed",
+    Callback     = function(val)
+        autofarmSpeed = val
+    end,
+})
+
+CombatTab:CreateToggle({
+    Name         = "Kill Aura in Autofarm",
+    Description  = "When off, autofarm only moves to NPCs without attacking",
+    CurrentValue = true,
+    Flag         = "AutofarmKillAura",
+    Callback     = function(val)
+        autofarmKillAura = val
+        notify("Autofarm Kill Aura", val and "Enabled" or "Disabled — movement only", 2)
+    end,
+})
+
+CombatTab:CreateSection("Orb Collection")
+
+CombatTab:CreateToggle({
+    Name         = "Auto Collect InstaKill",
+    Description  = "Fires touch on InstaKill orb whenever it's available",
+    CurrentValue = false,
+    Flag         = "OrbInstaKill",
+    Callback     = function(val)
+        orbInstaKill = val
+        notify("Orb", val and "InstaKill collection ON" or "InstaKill collection OFF", 2)
+    end,
+})
+
+CombatTab:CreateToggle({
+    Name         = "Auto Collect DoublePoints",
+    Description  = "Fires touch on DoublePoints orb whenever it's available",
+    CurrentValue = false,
+    Flag         = "OrbDoublePoints",
+    Callback     = function(val)
+        orbDoublePoints = val
+        notify("Orb", val and "DoublePoints collection ON" or "DoublePoints collection OFF", 2)
+    end,
+})
+
+CombatTab:CreateToggle({
+    Name         = "Auto Collect HealthRegen",
+    Description  = "Collects HealthRegen orb only when HP drops below threshold",
+    CurrentValue = false,
+    Flag         = "OrbHealthRegen",
+    Callback     = function(val)
+        orbHealthRegen = val
+        notify("Orb", val and "HealthRegen collection ON" or "HealthRegen collection OFF", 2)
+    end,
+})
+
+CombatTab:CreateSlider({
+    Name         = "HealthRegen Threshold",
+    Description  = "Collect regen orb when HP falls below this % of max",
+    Range        = { 10, 90 },
+    Increment    = 5,
+    Suffix       = "%",
+    CurrentValue = 50,
+    Flag         = "OrbRegenThreshold",
+    Callback     = function(val)
+        healthRegenThreshold = val / 100
+    end,
+})
+
+-- TAB: MODES
+local ModesTab = Window:CreateTab("🔥 Modes", 4483362458)
+
+ModesTab:CreateSection("One-Shot Activations")
+
+local oneShotModes = {
+    { "Semi God Mode",  "Fires heal remote",             semiGodMode   },
+    { "Kami Mode",      "Regeneration breathing",        kamiMode      },
+    { "Burn Mode",      "Heart Ablaze remote",           burnMode      },
+    { "Buff Mode",      "War Drums remote",              buffMode      },
+    { "Accelerate",     "Thunder acceleration remote",   accelerateMode},
+    { "Heal (SAR)",     "Clan furiosity heal remote",    sar           },
+}
+for _, v in ipairs(oneShotModes) do
+    ModesTab:CreateButton({
+        Name        = v[1],
+        Description = v[2],
+        Callback    = v[3],
+    })
+end
+
+ModesTab:CreateSection("Loop Modes")
+
+ModesTab:CreateToggle({
+    Name = "Loop Accelerate", CurrentValue = false, Flag = "LoopAcc",
+    Callback = function(val)
+        if val then startLoop("accelerate", "thundertang123", "Accelerate", 10)
+        else        stopLoop("accelerate", "Accelerate") end
+    end,
+})
+
+ModesTab:CreateToggle({
+    Name = "Loop Burn", CurrentValue = false, Flag = "LoopBurn",
+    Callback = function(val)
+        if val then startLoop("burn", "heart_ablaze_mode_remote", "Burn", 10)
+        else        stopLoop("burn", "Burn") end
+    end,
+})
+
+ModesTab:CreateToggle({
+    Name = "Loop Buff", CurrentValue = false, Flag = "LoopBuff",
+    Callback = function(val)
+        if val then startLoop("buff", "war_Drums_remote", "Buff", 10)
+        else        stopLoop("buff", "Buff") end
+    end,
+})
+
+ModesTab:CreateSection("Chronos Lock")
+
+ModesTab:CreateButton({
+    Name        = "🔒 Chronos Lock",
+    Description = "Accelerate · Burn · Loop Buff · Inf. Breath · Inf. Stamina · Hybrid · Invincibility",
+    Callback    = chronosLock,
+})
+
+-- TAB: PLAYER
+local PlayerTab = Window:CreateTab("👤 Player", 4483362458)
+
+PlayerTab:CreateSection("Race")
+
+for _, r in ipairs({ {"Demon",3}, {"Slayer",2}, {"Hybrid",4} }) do
+    PlayerTab:CreateButton({
+        Name     = "Set Race: " .. r[1],
+        Callback = function() changeRace(r[2], r[1]) end,
+    })
+end
+
+PlayerTab:CreateSection("Stats")
+
+PlayerTab:CreateButton({ Name = "Infinite Breath",  Callback = infiniteBreath  })
+PlayerTab:CreateButton({ Name = "Infinite Stamina", Callback = infiniteStamina })
+
+PlayerTab:CreateSection("Invincibility")
+
+PlayerTab:CreateButton({
+    Name = "Activate Invincibility",
+    Callback = function() activateInvincibility(); sendMessage("Invincibility activated!") end,
+})
+PlayerTab:CreateButton({
+    Name = "Deactivate Invincibility",
+    Callback = function() deactivateInvincibility(); sendMessage("Invincibility deactivated!") end,
+})
+
+PlayerTab:CreateSection("Stun / Status")
+
+PlayerTab:CreateButton({ Name = "Add Stun Value", Callback = addStun })
+
+PlayerTab:CreateToggle({
+    Name         = "Auto Remove Stun / iframe / Ragdoll",
+    Description  = "Continuously destroys stun-related values every 0.05s",
+    CurrentValue = false,
+    Flag         = "AutoRemoveStun",
+    Callback     = function(val)
+        if val then startErasing() else stopErasing() end
+    end,
+})
+
+PlayerTab:CreateSection("Player-to-Player Teleport")
+
+PlayerTab:CreateToggle({
+    Name         = "PTP  (LeftCtrl key)",
+    Description  = "Teleports you to the nearest player when LeftCtrl is pressed",
+    CurrentValue = true,
+    Flag         = "PTPToggle",
+    Callback     = function(val)
+        isonPTP = val
+        sendMessage(val and "PTP Activated!" or "PTP Deactivated!")
+    end,
+})
+
+-- TAB: SKILLS
+local SkillsTab = Window:CreateTab("✨ Skills", 4483362458)
+
+local skillList = {
+    "God Speed", "Regeneration", "Heart Ablaze", "Immense Reflexes",
+    "Spacial Awareness", "Furiosity", "Final Resort", "Soothing Voice",
+}
+
+SkillsTab:CreateSection("Equip to Skills Slot")
+
+for _, name in ipairs(skillList) do
+    SkillsTab:CreateButton({
+        Name     = "▶  " .. name,
+        Callback = function() moveSkillToSkills(name) end,
+    })
+end
+
+SkillsTab:CreateSection("Return to Original Folder")
+
+for _, name in ipairs(skillList) do
+    SkillsTab:CreateButton({
+        Name     = "◀  " .. name,
+        Callback = function() returnSkillToFolder(name) end,
+    })
+end
+
+-- TAB: COOLDOWNS
+local CooldownTab = Window:CreateTab("⏱ Cooldowns", 4483362458)
+
+CooldownTab:CreateSection("Reset")
+
+CooldownTab:CreateButton({
+    Name        = "Reset Clan Skill Cooldowns",
+    Description = "Sets CoolDown values to 1 inside Clan_Skills/Skills",
+    Callback    = resetClanCooldowns,
+})
+
+CooldownTab:CreateButton({
+    Name        = "Reset All Breathing / BDA Cooldowns",
+    Description = "Resets cooldowns across all known skill folders",
+    Callback    = resetAllCooldowns,
+})
+
+CooldownTab:CreateButton({
+    Name        = "Reset Mastery (all → 0)",
+    Description = "Zeros every Mastery IntValue under Power_Adder",
+    Callback    = resetMastery,
+})
+
+-- TAB: ANALYSIS
+local AnalysisTab = Window:CreateTab("📊 Analysis", 4483362458)
+
+AnalysisTab:CreateSection("Global Player Data  (→ Console)")
+
+local analyses = {
+    {"Yen Balance",  "Yen",             "Yen",      1},
+    {"Race",         "Race",            "race",     2},
+    {"Clan",         "Clan",            "clan",     3},
+    {"Power",        "Power",           "Power",    4},
+    {"BDA",          "Demon_Art",       "bda",      5},
+    {"BDA Spins",    "Demon_art_Spins", "BDA spins",6},
+}
+
+for _, a in ipairs(analyses) do
+    AnalysisTab:CreateButton({
+        Name     = "Fetch " .. a[1],
+        Callback = function() globalAnalysis(a[2], a[3], a[4]) end,
+    })
+end
+
+AnalysisTab:CreateButton({
+    Name        = "Check Unlocked Skills",
+    Description = "Records baseline then announces newly obtained skills via chat",
+    Callback    = function()
+        sendMessage("Processing analysis #7")
+        local prev, recorded = {}, {}
+        for _, p in ipairs(Players:GetPlayers()) do
+            local pd = ReplicatedStorage:FindFirstChild("Player_Data")
+            if pd and pd:FindFirstChild(p.Name) then
+                local inner = pd[p.Name]:FindFirstChild("unlocked_skills")
+                if inner then
+                    local current = {}
+                    for _, child in ipairs(inner:GetChildren()) do
+                        table.insert(current, child.Name)
+                    end
+                    if recorded[p.Name] then
+                        for _, n in ipairs(current) do
+                            if not table.find(prev[p.Name] or {}, n) then
+                                sendMessage(p.Name .. " obtained " .. n)
+                            end
+                        end
+                    else
+                        recorded[p.Name] = true
+                        prev[p.Name]     = current
+                        print(p.Name .. "'s skills recorded.")
+                    end
+                end
+            end
+        end
+    end,
+})
+
+
+-- CHAT COMMAND COMPAT  (all original commands still work)
+player.Chatted:Connect(function(msg)
+    local low = msg:lower()
+    -- modes
+    if     low == "!semigodmode"       then semiGodMode()
+    elseif low == "!kami"              then kamiMode()
+    elseif low == "!burn"              then burnMode()
+    elseif low == "!buff"              then buffMode()
+    elseif low == "!accelerate"        then accelerateMode()
+    elseif low == "!c3"                then sar()
+    elseif low == "!reaccelerate"      then accelerateMode()
+    elseif low == "!reburn"            then burnMode()
+    elseif low == "!rebuff"            then buffMode()
+    -- loops
+    elseif low == "!loopaccelerate"    then startLoop("accelerate","thundertang123","Accelerate",10)
+    elseif low == "!stoploopaccelerate"then stopLoop("accelerate","Accelerate")
+    elseif low == "!loopburn"          then startLoop("burn","heart_ablaze_mode_remote","Burn",10)
+    elseif low == "!stoploopburn"      then stopLoop("burn","Burn")
+    elseif low == "!loopbuff"          then startLoop("buff","war_Drums_remote","Buff",10)
+    elseif low == "!stoploopbuff"      then stopLoop("buff","Buff")
+    -- race / values
+    elseif low == "!demon"             then changeRace(3,"Demon")
+    elseif low == "!slayer"            then changeRace(2,"Slayer")
+    elseif low == "!hybrid"            then changeRace(4,"Hybrid")
+    elseif low == "!breath"            then infiniteBreath()
+    elseif low == "!stamina"           then infiniteStamina()
+    -- analysis
+    elseif low == "!yen"               then globalAnalysis("Yen","Yen",1)
+    elseif low == "!race"              then globalAnalysis("Race","race",2)
+    elseif low == "!clan"              then globalAnalysis("Clan","clan",3)
+    elseif low == "!power"             then globalAnalysis("Power","Power",4)
+    elseif low == "!bda"               then globalAnalysis("Demon_Art","bda",5)
+    elseif low == "!bdas"              then globalAnalysis("Demon_art_Spins","BDA spins",6)
+    -- ptp
+    elseif low == "!on"                then isonPTP = true;  sendMessage("PTP Activated!")
+    elseif low == "!off"               then isonPTP = false; sendMessage("PTP Deactivated!")
+    -- cooldowns
+    elseif low == "!rtz"               then resetClanCooldowns()
+    elseif low == "!re_rtz"            then resetClanCooldowns()
+    elseif low == "!rtz2"              then resetMastery()
+    elseif low == "!setcooldown5"      then resetAllCooldowns()
+    -- stun / invincibility
+    elseif low == "!add_stun"          then addStun()
+    elseif low == "!remove_stun"       then startErasing()
+    elseif low == "!stop"              then stopErasing(); isAttacking = false
+    elseif low == "!invincibility"     then activateInvincibility();   sendMessage("Invincibility activated!")
+    elseif low == "!disable_invincibility" then deactivateInvincibility(); sendMessage("Deactivated.")
+    -- kill aura / autofarm
+    elseif low == "!k.a1" then
+        if not isAttacking then
+            isAttacking = true
+            task.spawn(function()
+                while isAttacking do doKillAura(); task.wait(1.5) end
+            end)
+            sendMessage("K.A1 started!")
+        end
+    elseif low == "!autofarm"  then startAutofarm()
+    elseif low == "!stopfarm"  then stopAutofarm()
+    -- chronos
+    elseif low == "!chronos_lock" then chronosLock()
+    -- skills (case-sensitive originals preserved)
+    elseif msg == "!God_Speed"             then moveSkillToSkills("God Speed")
+    elseif msg == "!Regeneration"          then moveSkillToSkills("Regeneration")
+    elseif msg == "!Heart_Ablaze"          then moveSkillToSkills("Heart Ablaze")
+    elseif msg == "!Immense_Reflexes"      then moveSkillToSkills("Immense Reflexes")
+    elseif msg == "!Spacial_Awareness"     then moveSkillToSkills("Spacial Awareness")
+    elseif msg == "!Furiosity"             then moveSkillToSkills("Furiosity")
+    elseif msg == "!Final_Resort"          then moveSkillToSkills("Final Resort")
+    elseif msg == "!Soothing_Voice"        then moveSkillToSkills("Soothing Voice")
+    elseif msg == "!Return_God_Speed"      then returnSkillToFolder("God Speed")
+    elseif msg == "!Return_Regeneration"   then returnSkillToFolder("Regeneration")
+    elseif msg == "!Return_Heart_Ablaze"   then returnSkillToFolder("Heart Ablaze")
+    elseif msg == "!Return_Immense_Reflexes" then returnSkillToFolder("Immense Reflexes")
+    elseif msg == "!Return_Spacial_Awareness" then returnSkillToFolder("Spacial Awareness")
+    elseif msg == "!Return_Furiosity"      then returnSkillToFolder("Furiosity")
+    elseif msg == "!Return_Final_Resort"   then returnSkillToFolder("Final Resort")
+    elseif msg == "!Return_Soothing_Voice" then returnSkillToFolder("Soothing Voice")
+    -- timer
+    else
+        local secs = tonumber(msg:match("!(%d+)sec"))
+        if secs then
+            local custom = msg:match("!%d+sec%s*(.+)") or ""
+            task.spawn(function()
+                sendMessage("Timer: " .. secs .. "s started.")
+                task.wait(secs)
+                sendMessage((custom ~= "" and custom or "Time is up!") .. "  [" .. secs .. "s]")
+            end)
+            return
+        end
+        -- calculator
+        local expr = msg:match("^!(%d[%d%+%-%*/^%.]*)")
+        if expr then
+            local ok, res = pcall(loadstring, "return " .. expr)
+            if ok and res then
+                local ok2, val = pcall(res)
+                sendMessage(ok2 and ("= " .. tostring(val)) or "Invalid expression!")
+            end
+        end
+    end
+end)
+
+notify("Kōketsu Framework", "Loaded!  |  Insert to toggle GUI", 6)
